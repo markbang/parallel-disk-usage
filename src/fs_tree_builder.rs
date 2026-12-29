@@ -6,14 +6,21 @@ use super::{
     os_string_display::OsStringDisplay,
     reporter::{ErrorReport, Event, Reporter, error_report::Operation::*},
     size,
-    tree_builder::{Info, TreeBuilder},
 };
 use device_id::get_device_id;
+use std::path::PathBuf;
+
+#[cfg(not(target_os = "linux"))]
+use super::tree_builder::{Info, TreeBuilder};
+#[cfg(not(target_os = "linux"))]
 use pipe_trait::Pipe;
-use std::{
-    fs::{read_dir, symlink_metadata},
-    path::PathBuf,
-};
+#[cfg(not(target_os = "linux"))]
+use std::fs::{read_dir, symlink_metadata};
+
+#[cfg(target_os = "linux")]
+use deep_linux::{WalkPath, read_dir_children, symlink_metadata_node, symlink_metadata_path};
+#[cfg(target_os = "linux")]
+use rayon::prelude::*;
 
 /// Build a [`DataTree`] from a directory tree using [`From`] or [`Into`].
 ///
@@ -72,6 +79,131 @@ where
     HardlinksRecorder: RecordHardlinks<Size, Report> + Sync + ?Sized,
 {
     /// Create a [`DataTree`] from an [`FsTreeBuilder`].
+    #[cfg(target_os = "linux")]
+    fn from(builder: FsTreeBuilder<Size, SizeGetter, HardlinksRecorder, Report>) -> Self {
+        let FsTreeBuilder {
+            root,
+            size_getter,
+            hardlinks_recorder,
+            reporter,
+            device_boundary,
+            max_depth,
+        } = builder;
+
+        let root_dev = match device_boundary {
+            DeviceBoundary::Cross => None,
+            DeviceBoundary::Stay => match symlink_metadata_path(&root) {
+                Err(error) => {
+                    reporter.report(Event::EncounterError(ErrorReport {
+                        operation: SymlinkMetadata,
+                        path: &root,
+                        error,
+                    }));
+                    return DataTree::file(OsStringDisplay::os_string_from(&root), Size::default());
+                }
+                Ok(stats) => Some(get_device_id(&stats)),
+            },
+        };
+
+        fn build<Size, SizeGetter, HardlinksRecorder, Report>(
+            name: OsStringDisplay,
+            node: WalkPath,
+            max_depth: u64,
+            root_dev: Option<device_id::DeviceId>,
+            size_getter: &SizeGetter,
+            hardlinks_recorder: &HardlinksRecorder,
+            reporter: &Report,
+        ) -> DataTree<OsStringDisplay, Size>
+        where
+            Report: Reporter<Size> + Sync + ?Sized,
+            Size: size::Size + Send + Sync,
+            SizeGetter: GetSize<Size = Size> + Sync,
+            HardlinksRecorder: RecordHardlinks<Size, Report> + Sync + ?Sized,
+        {
+            let (is_dir, size, same_device) = match symlink_metadata_node(&node) {
+                Err(error) => {
+                    reporter.report(Event::EncounterError(ErrorReport {
+                        operation: SymlinkMetadata,
+                        path: &node.path,
+                        error,
+                    }));
+                    return DataTree::dir(name, Size::default(), Vec::new());
+                }
+                Ok(stats) => {
+                    let is_dir = stats.is_dir();
+                    let same_device =
+                        root_dev.is_none_or(|root_dev| get_device_id(&stats) == root_dev);
+                    let size = size_getter.get_size(&stats);
+                    reporter.report(Event::ReceiveData(size));
+                    hardlinks_recorder
+                        .record_hardlinks(RecordHardlinksArgument::new(
+                            &node.path, &stats, size, reporter,
+                        ))
+                        .ok();
+                    (is_dir, size, same_device)
+                }
+            };
+
+            let children = if is_dir && same_device {
+                match read_dir_children(&node, |error| {
+                    reporter.report(Event::EncounterError(ErrorReport {
+                        operation: AccessEntry,
+                        path: &node.path,
+                        error,
+                    }));
+                }) {
+                    Ok(children) => children,
+                    Err(error) => {
+                        reporter.report(Event::EncounterError(ErrorReport {
+                            operation: ReadDirectory,
+                            path: &node.path,
+                            error,
+                        }));
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+
+            // Release the parent directory descriptor before recursing so deep chains keep O(1) fds.
+            drop(node);
+
+            let max_depth = max_depth.saturating_sub(1);
+            let children = children.into_par_iter().map(|(child_name, child_node)| {
+                build(
+                    child_name,
+                    child_node,
+                    max_depth,
+                    root_dev,
+                    size_getter,
+                    hardlinks_recorder,
+                    reporter,
+                )
+            });
+
+            if max_depth > 0 {
+                DataTree::dir(name, size, children.collect())
+            } else {
+                let size = size + children.map(|child| child.size()).sum();
+                DataTree::dir(name, size, Vec::new())
+            }
+        }
+
+        let root_name = OsStringDisplay::os_string_from(&root);
+        build(
+            root_name,
+            WalkPath::root(root),
+            max_depth,
+            root_dev,
+            &size_getter,
+            hardlinks_recorder,
+            reporter,
+        )
+    }
+
+    /// Create a [`DataTree`] from an [`FsTreeBuilder`].
+    #[cfg(not(target_os = "linux"))]
     fn from(builder: FsTreeBuilder<Size, SizeGetter, HardlinksRecorder, Report>) -> Self {
         let FsTreeBuilder {
             root,
@@ -175,4 +307,6 @@ where
     }
 }
 
+#[cfg(target_os = "linux")]
+mod deep_linux;
 mod device_id;
